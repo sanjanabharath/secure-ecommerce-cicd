@@ -2,86 +2,107 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
-	"io"
 	"log"
 	"net/http"
-	"strings"
+	"sync"
 
 	"github.com/google/uuid"
 )
 
+
 type server struct {
-	addr string
+	addr  string
+	mux   *http.ServeMux
+	users map[string]User
+	mu    sync.RWMutex
 }
 
-var users = map[string]User{}
-
-func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	//GET Users
-	if r.Method == "GET" && r.URL.Path == "/users"{
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(200)
-		for _, user := range users {
-			fmt.Fprintln(w, user)
-		}
-
-		return
-	}
-	//POST
-	if r.Method == "POST" && r.URL.Path == "/users"{
-		body, err := io.ReadAll(r.Body)
-	if err != nil {
-		log.Println(err)
-		return
+func newServer(addr string) *server {
+	s := &server{
+		addr:  addr,
+		mux:   http.NewServeMux(),
+		users: make(map[string]User),
 	}
 
-	json.NewDecoder(r.Body).Decode(&req)
-	if name == "" {
+	s.routes()
+	return s
+}
+
+func (s *server) routes() {
+	s.mux.HandleFunc("GET /users", s.getUsers)
+	s.mux.HandleFunc("POST /users", s.createUser)
+	s.mux.HandleFunc("GET /users/{id}", s.getUser)
+}
+
+// GET /users
+func (s *server) getUsers(w http.ResponseWriter, r *http.Request) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	usersList := make([]User, 0, len(s.users))
+
+	for _, user := range s.users {
+		usersList = append(usersList, user)
+	}
+
+	writeJSON(w, http.StatusOK, usersList)
+}
+
+// POST /users
+func (s *server) createUser(w http.ResponseWriter, r *http.Request) {
+	var req CreateUserReq
+
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Error while parsing", http.StatusBadRequest)
+		return
+	}
+
+	if req.Name == "" {
 		http.Error(w, "Username is required", http.StatusBadRequest)
 		return
 	}
-userID := uuid.New().String()
-newUser := User{
-	ID: userID,
-	Name: string(body),
+
+	userID := uuid.New().String()
+
+	newUser := User{
+		ID:   userID,
+		Name: req.Name,
+	}
+
+	s.mu.Lock()
+	s.users[userID] = newUser
+	s.mu.Unlock()
+
+	writeJSON(w, http.StatusCreated, newUser)
 }
 
-	users[userID] = newUser 
+// GET /users/{id}
+func (s *server) getUser(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
 
-	w.WriteHeader(http.StatusCreated)
-	fmt.Fprintln(w, "User created")
+	s.mu.RLock()
+	user, exists := s.users[id]
+	s.mu.RUnlock()
 
-	return
+	if !exists {
+		http.Error(w, "User not found", http.StatusNotFound)
+		return
 	}
 
-	if r.Method == "GET" {
-		parts := strings.Split(r.URL.Path, "/")
+	writeJSON(w, http.StatusOK, user)
+}
 
-		if len(parts) == 3 && parts[1] == "users" {
-			id := parts[2]
 
-			user, exists := users[id]
-
-			if !exists {
-				http.Error(w, "User not found", http.StatusNotFound)
-				return
-			}
-
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(user)
-			return
-		}
-	}
-
-	http.Error(w, "Page not found", http.StatusBadRequest)
+// server
+func (s *server) Start() error {
+	log.Println("Server is listening on", s.addr)
+	return http.ListenAndServe(s.addr, s.mux)
 }
 
 func main() {
-	srv := &server{
-		addr : ":8080",
-	}
+	srv := newServer(":8080")
 
-	log.Println("Server is listening...")
-	http.ListenAndServe(srv.addr, srv)
+	if err := srv.Start(); err != nil {
+		log.Fatal(err)
+	}
 }
